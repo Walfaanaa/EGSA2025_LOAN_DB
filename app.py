@@ -21,31 +21,64 @@ st.caption("Live loan portfolio reporting | TiDB Cloud")
 
 
 # ============================================================
+# DATABASE CONFIGURATION
+# USE THE SAME SECRETS AS THE REGISTRATION APPLICATION
+# ============================================================
+DB_NAME = st.secrets["DB_NAME"]
+DB_TABLE = st.secrets["DB_TABLE"]
+
+LOAN_LEVELS = {
+    "level_1": {"amount": 5000, "rate": 5, "term": 15},
+    "level_2": {"amount": 10000, "rate": 5, "term": 20},
+    "level_3": {"amount": 15000, "rate": 10, "term": 30},
+    "level_4": {"amount": 25000, "rate": 15, "term": 60},
+    "level_5": {"amount": 50000, "rate": 25, "term": 90},
+    "level_6": {"amount": 100000, "rate": 15, "term": 180},
+}
+
+
+# ============================================================
 # DATABASE CONNECTION
-# Required Streamlit Secrets:
-# DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_SSL_CA
 # ============================================================
 def get_connection():
-    return mysql.connector.connect(
-        host=st.secrets["DB_HOST"],
-        port=int(st.secrets.get("DB_PORT", 4000)),
-        user=st.secrets["DB_USER"],
-        password=st.secrets["DB_PASSWORD"],
-        database="lottery_db",
-        ssl_ca=st.secrets["DB_SSL_CA"],
-        ssl_verify_cert=True,
-        ssl_verify_identity=True,
-        connection_timeout=20,
-    )
+
+    connection_args = {
+        "host": st.secrets["DB_HOST"],
+        "port": int(st.secrets.get("DB_PORT", 4000)),
+        "user": st.secrets["DB_USER"],
+        "password": st.secrets["DB_PASSWORD"],
+        "database": DB_NAME,
+        "connection_timeout": 30,
+        "autocommit": True,
+    }
+
+    ca_path = st.secrets.get("DB_SSL_CA")
+
+    if ca_path:
+
+        from pathlib import Path
+
+        if not Path(ca_path).is_file():
+            raise FileNotFoundError(
+                f"TiDB CA certificate not found: {ca_path}"
+            )
+
+        connection_args.update({
+            "ssl_ca": ca_path,
+            "ssl_verify_cert": True,
+            "ssl_verify_identity": True,
+        })
+
+    return mysql.connector.connect(**connection_args)
 
 
 # ============================================================
-# LOAD DATA FROM TIDB
+# LOAD LIVE DATA DIRECTLY FROM TIDB
+# NO STREAMLIT DATA CACHE
 # ============================================================
-@st.cache_data(ttl=60, show_spinner=False)
 def load_loan_data():
 
-    query = """
+    query = f"""
         SELECT
             loan_id,
             business_date,
@@ -60,7 +93,7 @@ def load_loan_data():
             due_date,
             phone_no,
             status
-        FROM lottery_db.EGSA2025_short_term_loan
+        FROM `{DB_NAME}`.`{DB_TABLE}`
         ORDER BY loan_id DESC
     """
 
@@ -68,15 +101,25 @@ def load_loan_data():
     cursor = None
 
     try:
+
         cursor = connection.cursor()
+
         cursor.execute(query)
 
         rows = cursor.fetchall()
-        columns = [column[0] for column in cursor.description]
 
-        return pd.DataFrame(rows, columns=columns)
+        columns = [
+            column[0]
+            for column in cursor.description
+        ]
+
+        return pd.DataFrame(
+            rows,
+            columns=columns
+        )
 
     finally:
+
         if cursor is not None:
             cursor.close()
 
@@ -90,6 +133,9 @@ def prepare_data(raw_df):
 
     df = raw_df.copy()
 
+    # --------------------------------------------------------
+    # NUMERIC CONVERSION
+    # --------------------------------------------------------
     numeric_columns = [
         "loan_id",
         "id",
@@ -97,18 +143,33 @@ def prepare_data(raw_df):
         "interest_rate",
         "interest_amount",
         "collection_amount",
-        "from_account",
-        "to_account",
-        "phone_no",
     ]
 
     for column in numeric_columns:
+
         df[column] = pd.to_numeric(
             df[column],
             errors="coerce",
         )
 
-    # Convert dates
+    # Keep account numbers and phone numbers as text.
+    # They are identifiers, not numeric measurements.
+    for column in [
+        "from_account",
+        "to_account",
+        "phone_no",
+    ]:
+
+        df[column] = (
+            df[column]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        )
+
+    # --------------------------------------------------------
+    # DATE CONVERSION
+    # --------------------------------------------------------
     df["business_date_parsed"] = pd.to_datetime(
         df["business_date"],
         format="mixed",
@@ -123,14 +184,22 @@ def prepare_data(raw_df):
         errors="coerce",
     )
 
-    # Text cleaning
+    # --------------------------------------------------------
+    # LOAN TYPE NORMALIZATION
+    # --------------------------------------------------------
     df["loan_type"] = (
         df["loan_type"]
         .fillna("Unspecified")
         .astype(str)
         .str.strip()
+        .str.lower()
+        .str.replace("-", "_", regex=False)
+        .str.replace(" ", "_", regex=False)
     )
 
+    # --------------------------------------------------------
+    # STATUS NORMALIZATION
+    # --------------------------------------------------------
     df["status"] = (
         df["status"]
         .fillna("Unspecified")
@@ -138,10 +207,12 @@ def prepare_data(raw_df):
         .str.strip()
     )
 
-    df["status_key"] = df["status"].str.casefold()
+    df["status_key"] = (
+        df["status"]
+        .str.casefold()
+    )
 
-    # Based on the supplied sample, collection_amount represents
-    # expected repayment, not actual cash collected.
+    # Expected repayment, not actual cash collected.
     df["expected_repayment"] = df["collection_amount"]
 
     return df
@@ -203,12 +274,70 @@ def make_excel_report(dataframe):
 def get_local_date():
 
     try:
+
         return pd.Timestamp.now(
             tz=ZoneInfo("Africa/Addis_Ababa")
         ).date()
 
     except Exception:
+
         return date.today()
+
+
+# ============================================================
+# LOAN LEVEL SUMMARY
+# ALWAYS DISPLAY ALL SIX LOAN LEVELS
+# ============================================================
+def get_loan_level_summary(dataframe):
+
+    summary = (
+        dataframe.groupby("loan_type")
+        .agg(
+            Loan_Count=("loan_id", "nunique"),
+            Principal_Disbursed=("disbursed_amount", "sum"),
+            Expected_Interest=("interest_amount", "sum"),
+            Expected_Repayment=("expected_repayment", "sum"),
+        )
+    )
+
+    # Include every configured level, even if no loan exists.
+    summary = summary.reindex(
+        list(LOAN_LEVELS.keys()),
+        fill_value=0
+    )
+
+    summary.index.name = "Loan Level"
+
+    summary["Loan_Count"] = (
+        summary["Loan_Count"].fillna(0).astype(int)
+    )
+
+    summary = summary.reset_index()
+
+    summary["Expected_Amount"] = summary["Loan Level"].map(
+        lambda level: LOAN_LEVELS[level]["amount"]
+    )
+
+    summary["Interest_Rate"] = summary["Loan Level"].map(
+        lambda level: LOAN_LEVELS[level]["rate"]
+    )
+
+    summary["Loan_Term_Days"] = summary["Loan Level"].map(
+        lambda level: LOAN_LEVELS[level]["term"]
+    )
+
+    return summary[
+        [
+            "Loan Level",
+            "Loan_Count",
+            "Expected_Amount",
+            "Interest_Rate",
+            "Loan_Term_Days",
+            "Principal_Disbursed",
+            "Expected_Interest",
+            "Expected_Repayment",
+        ]
+    ]
 
 
 # ============================================================
@@ -216,17 +345,71 @@ def get_local_date():
 # ============================================================
 try:
 
-    with st.spinner("Connecting to TiDB Cloud and loading loan records..."):
+    # --------------------------------------------------------
+    # LIVE DATABASE LOAD
+    # --------------------------------------------------------
+    with st.spinner(
+        "Connecting to TiDB Cloud and loading live loan records..."
+    ):
+
         raw_data = load_loan_data()
 
     if raw_data.empty:
 
-        st.warning("No loan records were found in the database.")
+        st.warning(
+            "No loan records were found in the connected database table."
+        )
+
+        st.info(
+            f"Database: {DB_NAME} | Table: {DB_TABLE}"
+        )
+
         st.stop()
 
     df = prepare_data(raw_data)
 
     today = get_local_date()
+
+    # ========================================================
+    # DATABASE VALIDATION
+    # ========================================================
+    with st.expander(
+        "🔍 Database Connection & Data Validation"
+    ):
+
+        st.write("Connected Database:", DB_NAME)
+
+        st.write("Connected Table:", DB_TABLE)
+
+        st.metric(
+            "Total Database Records",
+            f"{len(df):,}"
+        )
+
+        st.subheader("Loan Type Distribution")
+
+        loan_type_check = (
+            df.groupby("loan_type", dropna=False)
+            .agg(
+                Loan_Count=("loan_id", "nunique"),
+                Principal=("disbursed_amount", "sum"),
+            )
+            .reset_index()
+        )
+
+        st.dataframe(
+            loan_type_check,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.subheader("Latest 10 Database Records")
+
+        st.dataframe(
+            df.head(10),
+            use_container_width=True,
+            hide_index=True,
+        )
 
     # ========================================================
     # SIDEBAR FILTERS
@@ -237,16 +420,48 @@ try:
         f"Reporting date: {today.strftime('%d-%b-%Y')}"
     )
 
-    loan_type_options = sorted(
-        df["loan_type"].dropna().unique().tolist()
+    st.sidebar.caption(
+        f"Database: {DB_NAME}"
+    )
+
+    st.sidebar.caption(
+        f"Table: {DB_TABLE}"
+    )
+
+    # --------------------------------------------------------
+    # LOAN TYPE FILTER
+    # --------------------------------------------------------
+    loan_type_options = list(LOAN_LEVELS.keys())
+
+    available_loan_types = sorted(
+        df["loan_type"].unique().tolist()
     )
 
     selected_loan_types = st.sidebar.multiselect(
         "Loan Type",
         options=loan_type_options,
-        default=loan_type_options,
+        default=[
+            level for level in loan_type_options
+            if level in available_loan_types
+        ],
     )
 
+    # Allow other unexpected database values to be visible.
+    other_types = [
+        value for value in available_loan_types
+        if value not in loan_type_options
+    ]
+
+    if other_types:
+
+        st.sidebar.caption(
+            "Other database loan types: "
+            + ", ".join(other_types)
+        )
+
+    # --------------------------------------------------------
+    # STATUS FILTER
+    # --------------------------------------------------------
     status_options = sorted(
         df["status"].dropna().unique().tolist()
     )
@@ -257,18 +472,22 @@ try:
         default=status_options,
     )
 
+    # --------------------------------------------------------
+    # MEMBER SEARCH
+    # --------------------------------------------------------
     member_search = st.sidebar.text_input(
         "Search Member ID",
         placeholder="Enter member ID",
     )
 
-    # Filter by loan type and status
+    # --------------------------------------------------------
+    # APPLY FILTERS
+    # --------------------------------------------------------
     filtered = df[
         df["loan_type"].isin(selected_loan_types)
         & df["status"].isin(selected_statuses)
     ].copy()
 
-    # Member ID filter
     if member_search.strip():
 
         filtered = filtered[
@@ -282,12 +501,15 @@ try:
             )
         ]
 
-    # Business date filter
+    # --------------------------------------------------------
+    # BUSINESS DATE FILTER
+    # --------------------------------------------------------
     business_dates = df["business_date_parsed"].dropna()
 
     if not business_dates.empty:
 
         min_date = business_dates.min().date()
+
         max_date = business_dates.max().date()
 
         selected_date_range = st.sidebar.date_input(
@@ -398,7 +620,6 @@ try:
         filtered["due_monitoring"].eq("Overdue").sum()
     )
 
-    # First KPI row
     k1, k2, k3, k4 = st.columns(4)
 
     k1.metric(
@@ -421,7 +642,6 @@ try:
         format_money(expected_repayment),
     )
 
-    # Second KPI row
     k5, k6, k7, k8 = st.columns(4)
 
     k5.metric(
@@ -449,6 +669,31 @@ try:
         "collection_amount column. Actual collections and outstanding "
         "balances require verified payment transaction records."
     )
+
+    st.divider()
+
+    # ========================================================
+    # LOAN LEVEL ANALYSIS
+    # ========================================================
+    st.header("💰 Loan Level Analysis")
+
+    level_summary = get_loan_level_summary(filtered)
+
+    st.dataframe(
+        level_summary,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.subheader("Principal Disbursed by Loan Level")
+
+    level_chart = (
+        level_summary.set_index("Loan Level")[
+            ["Principal_Disbursed"]
+        ]
+    )
+
+    st.bar_chart(level_chart)
 
     st.divider()
 
@@ -493,7 +738,9 @@ try:
 
         st.bar_chart(type_chart)
 
-    # Loan type summary
+    # ========================================================
+    # LOAN TYPE SUMMARY
+    # ========================================================
     st.subheader("Loan Type Summary")
 
     type_summary = (
@@ -747,14 +994,14 @@ try:
             use_container_width=True,
         ):
 
-            load_loan_data.clear()
             st.rerun()
 
     with info_col:
 
         st.caption(
-            f"Records displayed: {len(filtered):,} | "
-            "Automatic cache refresh: 60 seconds"
+            f"Live database records: {len(df):,} | "
+            f"Records displayed after filters: {len(filtered):,} | "
+            "Database caching: Disabled"
         )
 
 
