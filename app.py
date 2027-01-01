@@ -29,11 +29,13 @@ DB_TABLE = st.secrets["DB_TABLE"]
 
 LOAN_LEVELS = {
     "level_1": {"amount": 5000, "rate": 5, "term": 15},
-    "level_2": {"amount": 10000, "rate": 5, "term": 20},
-    "level_3": {"amount": 15000, "rate": 10, "term": 30},
+    "level_2": {"amount": 10000, "rate": 8, "term": 30},
+    "level_3": {"amount": 15000, "rate": 10, "term": 45},
     "level_4": {"amount": 25000, "rate": 15, "term": 60},
     "level_5": {"amount": 50000, "rate": 25, "term": 90},
     "level_6": {"amount": 100000, "rate": 15, "term": 180},
+    "level_7": {"amount": 150000, "rate": 15, "term": 270},
+    "level_8": {"amount": 200000, "rate": 15, "term": 3600},
 }
 
 
